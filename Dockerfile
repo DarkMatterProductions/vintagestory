@@ -11,20 +11,26 @@ ARG USERNAME=vintagestory
 ARG HOMEPATH=/vintagestory
 ARG VSPATH=${HOMEPATH}/server
 ARG DATAPATH=${HOMEPATH}/data
+ARG BINPATH=${HOMEPATH}/bin
+ARG TMPPATH=${HOMEPATH}/tmp
 ENV SERVICE="${VSPATH}/VintagestoryServer.dll"
 ENV USERNAME=${USERNAME}
 ENV HOMEPATH=${HOMEPATH}
 ENV VSPATH=${VSPATH}
 ENV DATAPATH=${DATAPATH}
+ENV BINPATH=${BINPATH}
+ENV TMPPATH=${TMPPATH}
 
 ARG VS_VERSION=1.21.6
 ARG VERSION
 ARG VS_VERSION_STATE=stable
 ARG DOTNET_VERSION=8.0
+ARG RCON_CLI_VERSION=0.10.3
 ENV VS_VERSION=${VS_VERSION}
 ENV VERSION=${VERSION}
 ENV VS_VERSION_STATE=${VS_VERSION_STATE}
 ENV DOTNET_VERSION=${DOTNET_VERSION}
+ENV RCON_CLI_VERSION=${RCON_CLI_VERSION}
 
 LABEL org.opencontainers.image.source=https://github.com/DarkMatterProductions/vintagestory
 LABEL org.opencontainers.image.description="Vintage Story Dedicated Server on Ubuntu 24.04"
@@ -102,6 +108,15 @@ RUN groupadd -g ${GID_NUMBER} ${USERNAME} && \
 
 WORKDIR ${HOMEPATH}
 
+# Install rcon-cli
+RUN mkdir -p ${BINPATH} ${TMPPATH}/rcon && \
+    wget https://github.com/gorcon/rcon-cli/releases/download/v${RCON_CLI_VERSION}/rcon-${RCON_CLI_VERSION}-amd64_linux.tar.gz -O ${TMPPATH}/rcon/rcon.tar.gz && \
+    tar -C ${TMPPATH}/rcon -xvzf ${TMPPATH}/rcon/rcon.tar.gz && \
+    cp ${TMPPATH}/rcon/rcon-${RCON_CLI_VERSION}-amd64_linux/rcon ${BINPATH} && \
+    rm -rf ${TMPPATH}/rcon && \
+    chown -R ${USERNAME}: ${BINPATH} && \
+    chmod -R 755 ${BINPATH}/*
+
 # Install Vintage Story server
 RUN wget -P ${VSPATH} https://cdn.vintagestory.at/gamefiles/${VS_VERSION_STATE}/vs_server_linux-x64_${VS_VERSION}.tar.gz && \
     tar -C ${VSPATH} -xvzf ${VSPATH}/vs_server_linux-x64_${VS_VERSION}.tar.gz && \
@@ -118,6 +133,7 @@ COPY entrypoint.sh ${HOMEPATH}/entrypoint.sh
 COPY generate-config.py ${HOMEPATH}/generate-config.py
 COPY server-config.yaml ${HOMEPATH}/server-config.yaml
 COPY vintage_rcon_client /vintage_rcon_client
+COPY release-notes.md ${HOMEPATH}/RELEASE_NOTES.md
 
 # Set permissions, change ownership
 RUN chmod 755 ${HOMEPATH}/entrypoint.sh && \

@@ -1,9 +1,81 @@
 #!/usr/bin/env bash
+# entrypoint.sh
+
+# Wait up to $1 seconds for the server to exit; return 1 if it's still running
+wait_for_exit() {
+  local deadline=$((SECONDS + $1))
+  while kill -0 "$VS_PID" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# SIGTERM, a short wait, then SIGKILL
+force_stop() {
+  echo "Sending SIGTERM to Vintage Story..."
+  kill -TERM "$VS_PID" 2>/dev/null || true
+  if ! wait_for_exit 5; then
+    echo "Server is still running, sending SIGKILL..."
+    kill -KILL "$VS_PID" 2>/dev/null || true
+  fi
+}
+
+# Function to handle signals
+shutdown() {
+  local CONTAINER_SIGNAL=$1
+  local exit_code=0
+  trap '' TERM INT # ignore repeat signals while shutting down
+  echo "Received ${CONTAINER_SIGNAL}, shutting down Vintage Story..."
+
+  if [[ -n "${VS_PID:-}" ]]; then
+    if "${BINPATH}/rcon" -a "${VS_RCON_SERVER_CFG_IP}:${VS_RCON_SERVER_CFG_PORT}" \
+      -p "${VS_RCON_SERVER_CFG_PASSWORD}" -T 5s "/stop"; then
+      if ! wait_for_exit "$VS_SHUTDOWN_TIMEOUT"; then
+        echo "Server did not exit within ${VS_SHUTDOWN_TIMEOUT}s."
+        force_stop
+      fi
+    else
+      echo "ERROR: RCON stop command failed."
+      force_stop
+    fi
+    wait "$VS_PID" || exit_code=$?
+  fi
+
+  exit "$exit_code"
+}
+
+# Download URL $1 to file $2 unless it already exists
+download_mod() {
+  local url=$1
+  local dest=$2
+
+  if [[ -f "$dest" ]]; then
+    echo "Mod already exists: $dest, skipping download."
+    return
+  fi
+
+  echo "Downloading mod_url: $url"
+  if ! curl -fsSL "$url" -o "${dest}.part"; then
+    rm -f "${dest}.part"
+    echo "ERROR: Failed to download $url"
+    exit 1
+  fi
+  mv "${dest}.part" "$dest"
+}
+
+# Trap SIGTERM and SIGINT
+trap 'shutdown SIGTERM' TERM
+trap 'shutdown SIGINT' INT
+
 set -e
 
 HOMEPATH=${HOMEPATH:-/vintagestory}
 VSPATH=${VSPATH:-/vintagestory/server}
 DATAPATH=${DATAPATH:-/vintagestory/data}
+BINPATH=${BINPATH:-/vintagestory/bin}
+TMPPATH=${TMPPATH:-/vintagestory/tmp}
 USERNAME=${USERNAME:-vintagestory}
 SERVICE=${SERVICE}
 OPTIONS=$*
@@ -14,14 +86,19 @@ ENABLE_CHAT_LOGGING=${ENABLE_CHAT_LOGGING:-"false"}
 VS_MODS=${VS_MODS:-""} # Comma-separated list of mod urls
 VS_RCON_MOD_VERSION=${VS_RCON_MOD_VERSION:-"2.0.2"}
 FORCE_REGENERATE_CONFIG=${FORCE_REGENERATE_CONFIG:-"false"}
+VS_SHUTDOWN_TIMEOUT=${VS_SHUTDOWN_TIMEOUT:-30}
+export VS_RCON_SERVER_CFG_IP=${VS_RCON_SERVER_CFG_IP:-127.0.0.1}
+export VS_RCON_SERVER_CFG_PORT=${VS_RCON_SERVER_CFG_PORT:-42425}
 
 echo "=========================================="
 echo "Starting Vintagestory Server..."
 echo "=========================================="
 echo "Vintagestory Server path: $VSPATH"
 echo "Vintagestory Data path: $DATAPATH"
+echo "Installation Temp Directory Data path: $TMPPATH"
 echo "Debug logging: $ENABLE_DEBUG_LOGGING"
 echo "Chat logging: $ENABLE_CHAT_LOGGING"
+echo "Shutdown timeout: ${VS_SHUTDOWN_TIMEOUT}s"
 echo "Running initial setup as: $(whoami)"
 echo "Service User: $USERNAME (${UID_NUMBER}:${GID_NUMBER})"
 echo "Options: $OPTIONS"
@@ -57,8 +134,8 @@ echo "  VS_CFG_HOSTED_MODE: ${VS_CFG_HOSTED_MODE:-<not set>}"
 echo "  VS_CFG_HOSTED_MODE_ALLOW_MODS: ${VS_CFG_HOSTED_MODE_ALLOW_MODS:-<not set>}"
 echo ""
 echo "RCON Server Configuration (VS_RCON_SERVER_CFG_*):"
-echo "  VS_RCON_SERVER_CFG_PORT: ${VS_RCON_SERVER_CFG_PORT:-<not set>}"
-echo "  VS_RCON_SERVER_CFG_IP: ${VS_RCON_SERVER_CFG_IP:-<not set>}"
+echo "  VS_RCON_SERVER_CFG_IP: ${VS_RCON_SERVER_CFG_IP}"
+echo "  VS_RCON_SERVER_CFG_PORT: ${VS_RCON_SERVER_CFG_PORT}"
 echo "  VS_RCON_SERVER_CFG_PASSWORD: ${VS_RCON_SERVER_CFG_PASSWORD:+***set***}"
 echo "  VS_RCON_SERVER_CFG_TIMEOUT: ${VS_RCON_SERVER_CFG_TIMEOUT:-<not set>}"
 echo "  VS_RCON_SERVER_CFG_MAXCONNECTIONS: ${VS_RCON_SERVER_CFG_MAXCONNECTIONS:-<not set>}"
@@ -103,14 +180,13 @@ echo "=========================================="
 
 # Ensure data directory structure exists and has proper ownership
 echo "Setting up data directory..."
-mkdir -p "${DATAPATH}/Logs" "${DATAPATH}/Saves" "${DATAPATH}/Backups" "${DATAPATH}/Playerdata" "${DATAPATH}/Mods"
+mkdir -p "${DATAPATH}/Logs" "${DATAPATH}/Saves" "${DATAPATH}/Backups" "${DATAPATH}/Playerdata" "${DATAPATH}/Mods" "${DATAPATH}/ModConfig"
 
 # Generate serverconfig.json from environment variables if it doesn't exist
 # or if FORCE_REGENERATE_CONFIG is set
 if [ ! -f "${DATAPATH}/serverconfig.json" ] || [ "${FORCE_REGENERATE_CONFIG}" == "true" ]; then
   echo "Generating serverconfig.json from environment variables..."
-  python3 "${HOMEPATH}/generate-config.py" "${DATAPATH}/serverconfig.json"
-  if [ $? -ne 0 ]; then
+  if ! python3 "${HOMEPATH}/generate-config.py" "${DATAPATH}/serverconfig.json"; then
     echo "ERROR: Failed to generate serverconfig.json"
     exit 1
   fi
@@ -120,30 +196,19 @@ fi
 
 if [[ "${VS_RCON_ENABLED}" == true ]]; then
   rcon_mod_url="https://mods.vintagestory.at/download/67715/VintageRCon-${VS_RCON_MOD_VERSION}.zip"
-  echo "Downloading mod_url: $rcon_mod_url"
-  if [[ -f "${DATAPATH}/Mods/$(basename ${rcon_mod_url})" ]]; then
-    echo "Mod already exists: ${DATAPATH}/Mods/$(basename ${rcon_mod_url}), skipping download."
-  else
-    curl -sL "${rcon_mod_url}" -o "${DATAPATH}/Mods/$(basename ${rcon_mod_url})"
-    mkdir -p /vintagestory/data/ModConfig
-  fi
+  download_mod "${rcon_mod_url}" "${DATAPATH}/Mods/$(basename "${rcon_mod_url}")"
   CURR_DIR=$(pwd)
   cd /vintage_rcon_client
-  python ./generate_vsrcon_config.py -f /vintagestory/data/ModConfig/vsrcon.json
+  python ./generate_vsrcon_config.py -f "${DATAPATH}/ModConfig/vsrcon.json"
   python ./generate_vsrconclient_config.py -f /vintage_rcon_client/client-config.yaml --monochrome
-  cd ${CURR_DIR}
+  cd "${CURR_DIR}"
 else
   echo "RCON mod not enabled, skipping download."
 fi
 
 for mod_url_path in ${VS_MODS//,/ }; do
   mod_url="https://mods.vintagestory.at/download/${mod_url_path}"
-  echo "Downloading mod_url: https://mods.vintagestory.at/download/$mod_url"
-  if [[ -f "${DATAPATH}/Mods/$(basename ${mod_url})" ]]; then
-    echo "Mod already exists: ${DATAPATH}/Mods/$(basename ${mod_url}), skipping download."
-    continue
-  fi
-  curl -sL "${mod_url}" -o "${DATAPATH}/Mods/$(basename ${mod_url})"
+  download_mod "${mod_url}" "${DATAPATH}/Mods/$(basename "${mod_url}")"
 done
 
 # Ensure proper ownership of everything under the data directory
@@ -160,7 +225,8 @@ echo "Executing server as user: $USERNAME"
 echo "Starting server: dotnet ${SERVICE} --dataPath ${DATAPATH} ${OPTIONS}"
 echo "=========================================="
 
-exec gosu ${UID_NUMBER}:${GID_NUMBER} dotnet "${SERVICE}" --dataPath "${DATAPATH}" ${OPTIONS} &
+gosu ${UID_NUMBER}:${GID_NUMBER} dotnet "${SERVICE}" --dataPath "${DATAPATH}" ${OPTIONS} &
+VS_PID=$!
 
 # Tail logs
 echo "Initializing log monitoring..."
@@ -176,21 +242,21 @@ chown ${UID_NUMBER}:${GID_NUMBER} ${DATAPATH}/Logs/*.log
 
 # Always-on logs
 echo "Tailing main log files..."
-exec tail -f ${DATAPATH}/Logs/server-audit.log &
-exec tail -f ${DATAPATH}/Logs/server-crash.log &
-exec tail -f ${DATAPATH}/Logs/server-main.log &
-exec tail -f ${DATAPATH}/Logs/server-worldgen.log &
+tail -f ${DATAPATH}/Logs/server-audit.log &
+tail -f ${DATAPATH}/Logs/server-crash.log &
+tail -f ${DATAPATH}/Logs/server-main.log &
+tail -f ${DATAPATH}/Logs/server-worldgen.log &
 
 # Conditional logs
 if [[ "$ENABLE_DEBUG_LOGGING" == "true" ]]; then
   echo "Enabling debug logging..."
-  exec tail -f ${DATAPATH}/Logs/server-build.log &
-  exec tail -f ${DATAPATH}/Logs/server-debug.log &
+  tail -f ${DATAPATH}/Logs/server-build.log &
+  tail -f ${DATAPATH}/Logs/server-debug.log &
 fi
 
 if [[ "$ENABLE_CHAT_LOGGING" == "true" ]]; then
   echo "Enabling chat logging..."
-  exec tail -f ${DATAPATH}/Logs/server-chat.log &
+  tail -f ${DATAPATH}/Logs/server-chat.log &
 fi
 
 if [[ "${VS_RCON_ENABLED}" == true ]]; then
@@ -200,4 +266,9 @@ else
   echo "RCON mod not enabled, skipping RCON web client startup."
 fi
 
-wait -n
+# Wait for application to exit
+VS_EXIT_CODE=0
+wait "$VS_PID" || VS_EXIT_CODE=$?
+
+echo "Vintage Story exited with code $VS_EXIT_CODE"
+exit $VS_EXIT_CODE

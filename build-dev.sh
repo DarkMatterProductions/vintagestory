@@ -44,6 +44,47 @@ COLORIZE_STRING() {
   printf "${OUTERCOLORRESET}%s${RESET}\n" "${EXPANDED_TEXT}"
 }
 
+COLORIZE_STRING_PENDING() {
+  local STRING_COLOR=$1
+  shift 1
+  local TEXT="$*"
+  local COLOR="${!STRING_COLOR}"
+  local RESET
+  local OUTERCOLORRESET
+  RESET=$(printf '%b' "${NC}")
+  OUTERCOLORRESET=$(printf '%b%b' "${NC}" "${COLOR}")
+
+  # First, expand the text to resolve color variables
+  local EXPANDED_TEXT
+  EXPANDED_TEXT=$(printf '%b' "${TEXT}")
+
+  # Replace ANSI reset codes with reset + action color
+  EXPANDED_TEXT="${EXPANDED_TEXT//${RESET}/${OUTERCOLORRESET}}"
+
+  printf "${OUTERCOLORRESET}%s${RESET}\r" "${EXPANDED_TEXT}"
+}
+
+COLORIZE_STRING_FINISH() {
+  local STRING_COLOR=$1
+  shift 1
+  local BUFFER=$1
+  shift 1
+  local TEXT="$*"
+  local COLOR="${!STRING_COLOR}"
+  local RESET
+  local OUTERCOLORRESET
+  RESET=$(printf '%b' "${NC}")
+  OUTERCOLORRESET=$(printf '%b%b' "${NC}" "${COLOR}")
+
+  # First, expand the text to resolve color variables
+  local EXPANDED_TEXT
+  EXPANDED_TEXT=$(printf '%b' "${TEXT}")
+
+  # Replace ANSI reset codes with reset + action color
+  EXPANDED_TEXT="${EXPANDED_TEXT//${RESET}/${OUTERCOLORRESET}}"
+  printf "${OUTERCOLORRESET}\e[${BUFFER}C%s${RESET}\n" "${EXPANDED_TEXT}"
+}
+
 COLORIZE_PADDING() {
   local STRING="$1"
   local START="${2:-21}"
@@ -176,12 +217,28 @@ list_item() {
 error_string() {
   COLORIZE_STRING LIGHTRED "$*"
 }
+warning_string() {
+  COLORIZE_STRING YELLOW "$*"
+}
+
+action_string_pending() {
+  local TEXT="$*"
+  COLORIZE_STRING_PENDING CYAN "$TEXT"
+  export ACTION_CHAR_COUNT=${#TEXT}
+}
+
+action_success_string() {
+  local BUFFER="$1"
+  shift 1
+  COLORIZE_STRING_FINISH LIGHTGREEN "${BUFFER}" "$@"
+}
 
 run_cmd(){
   local COMMAND="$*"
   local OUTPUT
   OUTPUT=$(${COMMAND} 2>&1)
   local RC=$?
+  echo "${OUTPUT}" >> ./workflow.log
   if [ "$RC" -ne 0 ]; then
     error_string "Error executing command ${MAGENTA}${COMMAND}${NC}"
     error_string "$OUTPUT"
@@ -194,9 +251,18 @@ run_cmd(){
 execute() {
   local TASK_STEP_OUTPUT="$1"
   shift 1
-  local COMMAND="$*"
-  action_string ${TASK_STEP_OUTPUT}
-  run_cmd ${COMMAND}
+  action_string "${TASK_STEP_OUTPUT}"
+  local OUTPUT
+  OUTPUT=$("$@" 2>&1)
+  local RC=$?
+  echo "${OUTPUT}" >> ./workflow.log
+  if [ "$RC" -ne 0 ]; then
+    error_string "Error executing command: $*"
+    error_string "$OUTPUT"
+    exit "$RC"
+  else
+    return "$RC"
+  fi
 }
 
 check_vars() {
@@ -209,13 +275,13 @@ check_vars() {
 }
 
 ## Script Code Starts Here
+rm ./workflow.log 2>/dev/null || true
 
 VS_VERSION_ARG=$1
-ARG_2=$2
 
 if [[ -z "${VS_VERSION_ARG}" ]]; then
   INDENT=$(printf -- ' %.0s' {1..27})
-  error_string "${RED}Argument required. Syntax: $(basename $0) [stable|unstable]\n${INDENT}$(basename $0) <VS-version> <state-metadata[stable|unstable]>${NC}"
+  error_string "${RED}Argument required. Syntax: $(basename $0) [stable|unstable]${NC}"
   exit 1
 fi
 
@@ -224,12 +290,6 @@ if [[ "${VS_VERSION_ARG}" == "stable" ]]; then
   VS_VERSION_STATE="stable"
 elif [[ "${VS_VERSION_ARG}" == "unstable" ]]; then
   IDENTIFIED_VS_VERSION=$(curl -s https://api.vintagestory.at/latestunstable.txt)
-  VS_VERSION_STATE="unstable"
-fi
-
-if [[ "${ARG_2}" == "stable" ]]; then
-  VS_VERSION_STATE="stable"
-elif [[ "${ARG_2}" == "unstable" ]]; then
   VS_VERSION_STATE="unstable"
 fi
 
@@ -254,39 +314,46 @@ declare -A VS_STATE_DOTNET_VERSION=(
 VS_VERSION="${VS_VERSION_ARRAY[MAJOR]}.${VS_VERSION_ARRAY[MINOR]}.${VS_VERSION_ARRAY[BUILD]}${VS_VERSION_ARRAY[DEVHASH]}"
 DOTNET_VERSION=${VS_STATE_DOTNET_VERSION[${VS_VERSION_ARRAY[MAJOR]}.${VS_VERSION_ARRAY[MINOR]}]}
 
+section_header_string "Container Build"
+step_header_string "Environment Initialization"
 section_header_string "Docker Build"
 step_header_string "Environment Initialization"
+action_string_pending "Initializing pyenv environment..."
 if [ ! "$MSYSTEM" = "MINGW64" ]; then
   export PYENV_ROOT="$HOME/.pyenv"
   [[ -d $PYENV_ROOT/bin ]] && export PATH="$PYENV_ROOT/bin:$PATH"
   eval "$(pyenv init - bash)"
   eval "$(pyenv virtualenv-init -)"
 fi
+action_success_string "${ACTION_CHAR_COUNT}" "Done"
 sub_step_header_string "Initializing Python Environment"
 execute "Selecting Python ${LAVENDER}${PYTHON_VERSION}${NC}." pyenv local "${PYTHON_VERSION}"
-execute "Installing System Dependencies: ${LAVENDER}pipenv & requests${NC}." "python${PYTHON_SHORT_VERSION} -m pip install pipenv requests"
-execute "Installing Python Dependencies into Virtual Environment" "python -m pipenv install --python ${PYTHON_SHORT_VERSION} -r ./vintage_rcon_client/requirements.txt"
+execute "Installing System Dependencies: ${LAVENDER}pipenv & requests${NC}." "python${PYTHON_SHORT_VERSION}" -m pip install pipenv requests
+execute "Installing Python Dependencies into Virtual Environment" "python${PYTHON_SHORT_VERSION}" -m pipenv install --python "${PYTHON_SHORT_VERSION}" -r ./vintage_rcon_client/requirements.txt
 
 sub_step_header_string "Cleaning Git Tags for Semver"
-execute "Purging Local Git Tags" "git tag -d $(git tag -l)"
-execute "Pulling Git Tags" "git fetch origin --tags"
+execute "Purging Local Git Tags" git tag -d $(git tag -l)
+execute "Pulling Git Tags" git fetch origin --tags
 action_string "Pulled (${LAVENDER}$(git --no-pager tag | wc -l)${NC}) tags from Repository."
 
 sub_step_header_string "Generating Semver Arguments"
-SEMVER_ARGS="--name vintagestory --dev --env-file --vs-version ${VS_VERSION} --no-create-git-tag"
+SEMVER_ARGS=(--name vintagestory --dev --env-file --no-create-git-tag --vs-version "${VS_VERSION}")
+execute "Generating Version with arguments: ${LAVENDER}${SEMVER_ARGS[*]}${NC}" python ./semver.py "${SEMVER_ARGS[@]}"
 
-execute "Generating Version with arguments: ${LAVENDER}${SEMVER_ARGS}${NC}" python ./semver.py "${SEMVER_ARGS}"
-action_string "Loading Build Environment Variables"
+action_string_pending "Loading Build Environment Variables..."
 source build.env
+action_success_string "${ACTION_CHAR_COUNT}" "Done"
 
 declare TAG_MATRIX=(
   "${DOCKER_VERSION_NEW}-python3-trixie-slim"
   "${DOCKER_VERSION_NEW}"
+  "${DOCKER_TAG}-python3-trixie-slim"
+  "${DOCKER_TAG}"
 )
 
 declare REPOSITORIES=(
+  dcr.dmpsys.in/vintagestory
 )
-
 
 step_header_string "Vintage Story Docker Image Build"
 info_string "Image Version: ${LAVENDER}${VERSION}${NC} Vintage Story Version: ${LAVENDER}${VS_VERSION}${NC}"
@@ -296,19 +363,60 @@ for tag in "${TAG_MATRIX[@]}"; do list_item "${LAVENDER}${tag}${NC}"; done
 
 list_header "Target Repositories"
 for repo in "${REPOSITORIES[@]}"; do list_item "${LAVENDER}${repo}${NC}"; done
-execute "Building Container image: dcr.dmpsys.in/vintagestory:${VS_VERSION}-${DOCKER_VERSION_NEW}" docker build --build-arg VS_VERSION_STATE="${VS_VERSION_STATE}" --build-arg VERSION="${VERSION}" --build-arg VS_VERSION="${VS_VERSION}" --build-arg DOTNET_VERSION="${DOTNET_VERSION}" -t dcr.dmpsys.in/vintagestory:"${VS_VERSION}-${DOCKER_VERSION_NEW}" .
-execute "Pushing Image to (${LAVENDER}dcr.dmpsys.in/vintagestory${NC}) Registry" docker push dcr.dmpsys.in/vintagestory:"${VS_VERSION}-${DOCKER_VERSION_NEW}"
+BUILD_IMAGE="vintagestory:${VS_VERSION}-${DOCKER_VERSION_NEW}"
+execute "Building Container image: ${BUILD_IMAGE}" docker build --build-arg VERSION="${VERSION}" --build-arg VS_VERSION_STATE="${VS_VERSION_STATE}" --build-arg VS_VERSION="${VS_VERSION}" --build-arg DOTNET_VERSION="${DOTNET_VERSION}" -t ${BUILD_IMAGE} .
 
 step_header_string "Publishing Images"
-execute "Logging into GHCR" bash -c "echo ${GHCR_TOKEN} | docker login ghcr.io -u ${GHCR_USERNAME} --password-stdin"
+
 for repo in "${REPOSITORIES[@]}"; do
   action_string "Processing Image for Repository: ${LAVENDER}${repo}${NC}"
   for tag in "${TAG_MATRIX[@]}";do
     action_string "Processing Image Tag: ${LAVENDER}${tag}${NC}"
-    execute "  Tagging Image: ${LAVENDER}${repo}:${tag}${NC}" "docker tag dcr.dmpsys.in/vintagestory:${VS_VERSION}-${DOCKER_VERSION_NEW} ${repo}:${tag}"
-    execute "  Pushing Image to Repository: ${LAVENDER}${repo}${NC}" "docker push ${repo}:${tag}"
+    execute "  Tagging Image: ${LAVENDER}${repo}:${tag}${NC}" docker tag "${BUILD_IMAGE}" "${repo}":"${tag}"
+    execute "  Pushing Image to Repository: ${LAVENDER}${repo}${NC}" docker push "${repo}":"${tag}"
   done
+  if [[ "${VS_VERSION_STATE}" == "stable" ]]; then
+    action_string "Processing (${LAVENDER}${VS_VERSION_STATE}${NC}) Image Tag: ${LAVENDER}latest${NC}"
+    execute "  Tagging Image: ${LAVENDER}${repo}:${tag}${NC}" docker tag "${BUILD_IMAGE}" "${repo}":latest
+    execute "  Pushing Image to Repository: ${LAVENDER}${repo}${NC}" docker push "${repo}":latest
+  fi
 done
+
+step_header_string "GitHub Release"
+RELEASE_NOTES="## Vintage Story Docker Image Release
+
+**Vintage Story Version:** \`${VS_VERSION}\`
+**Docker Image Version:** \`${DOCKER_TAG}\`
+**Release State:** \`${VS_VERSION_STATE}\`
+
+### Included Commits
+$(git --no-pager log "${VERSION_OLD}"..HEAD --format="%x1f%h%x1e%B" | awk '
+  BEGIN { RS="\x1f" }
+  NR>1 {
+    split($0, parts, "\x1e")
+    hash = parts[1]
+    n = split(parts[2], lines, "\n")
+    for (i=1; i<=n; i++) {
+      if (lines[i] != "") { print "- " lines[i] " (" hash ")"; break }
+    }
+  }
+')
+
+### Docker Image Tags
+$(for tag in "${TAG_MATRIX[@]}"; do echo "- \`${tag}\`"; done)
+$(if [[ "${VS_VERSION_STATE}" == "stable" ]]; then echo "- \`latest\`"; fi)
+
+### Available Repositories
+$(for repo in "${REPOSITORIES[@]}"; do echo "- \`${repo}\`"; done)"
+cat > ./release-notes.md <<EOF
+${RELEASE_NOTES}
+EOF
+
+PRERELEASE=()
+if [[ "${VS_VERSION_STATE}" == "unstable" ]]; then
+  PRERELEASE=(--prerelease)
+fi
+
 step_header_string "Build Cleanup"
 execute "Pruning unused images" docker image prune -f
 execute "Removing ${LAVENDER}build.env${NC} File" rm build.env
