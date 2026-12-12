@@ -71,8 +71,6 @@ download_mod() {
 trap 'shutdown SIGTERM' TERM
 trap 'shutdown SIGINT' INT
 
-set -e
-
 HOMEPATH=${HOMEPATH:-/vintagestory}
 VSPATH=${VSPATH:-/vintagestory/server}
 DATAPATH=${DATAPATH:-/vintagestory/data}
