@@ -44,8 +44,6 @@ shutdown() {
     fi
     wait "$VS_PID" || exit_code=$?
   fi
-
-  exit "$exit_code"
 }
 
 # Download URL $1 to file $2 unless it already exists
