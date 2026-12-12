@@ -30,8 +30,10 @@ shutdown() {
   echo "Received ${CONTAINER_SIGNAL}, shutting down Vintage Story..."
 
   if [[ -n "${VS_PID:-}" ]]; then
+    "${BINPATH}/rcon" -a "${VS_RCON_SERVER_CFG_IP}:${VS_RCON_SERVER_CFG_PORT}" \
+      -p "${VS_RCON_SERVER_CFG_PASSWORD}" -T 5s "announce Vintage Story Server is shutting down..."
     if "${BINPATH}/rcon" -a "${VS_RCON_SERVER_CFG_IP}:${VS_RCON_SERVER_CFG_PORT}" \
-      -p "${VS_RCON_SERVER_CFG_PASSWORD}" -T 5s "/stop"; then
+      -p "${VS_RCON_SERVER_CFG_PASSWORD}" -T 5s "stop"; then
       if ! wait_for_exit "$VS_SHUTDOWN_TIMEOUT"; then
         echo "Server did not exit within ${VS_SHUTDOWN_TIMEOUT}s."
         force_stop

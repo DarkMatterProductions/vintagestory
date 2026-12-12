@@ -377,8 +377,6 @@ for repo in "${REPOSITORIES[@]}"; do
   done
   if [[ "${VS_VERSION_STATE}" == "stable" ]]; then
     action_string "Processing (${LAVENDER}${VS_VERSION_STATE}${NC}) Image Tag: ${LAVENDER}latest${NC}"
-    execute "  Tagging Image: ${LAVENDER}${repo}:${tag}${NC}" docker tag "${BUILD_IMAGE}" "${repo}":latest
-    execute "  Pushing Image to Repository: ${LAVENDER}${repo}${NC}" docker push "${repo}":latest
   fi
 done
 
